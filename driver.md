@@ -1,14 +1,20 @@
 # ESP32-C3 Pure C Bare-Metal Drivers Reference
 
-This guide covers all pure C hardware drivers and bare-metal startup files for the **ESP32-C3** (`RV32IMC` RISC-V) when all source and header files sit together in one flat working directory without a `Makefile` or the Arduino IDE.
+This reference documents the pure C hardware drivers and startup files for the **ESP32-C3** (`RV32IMC` RISC-V) when all files live together in one flat working directory without a `Makefile` or the Arduino IDE.
 
-> **Hardware & TRM Note:** Drivers use direct `volatile uint32_t *` memory-mapped I/O. Confirm exact register offsets, bit positions, and GPIO Matrix signal IDs against your **ESP32-C3 Technical Reference Manual (TRM)** and board schematic before flashing.
+Every example below matches the exact types, constants, headers, and function signatures so you do not hit missing-header, wrong-flag, or signature-mismatch compile errors.
+
+> **Hardware & TRM Note:** Drivers write directly to memory-mapped I/O registers (`volatile uint32_t *`). Confirm exact register offsets, bit indices, and GPIO Matrix signal IDs against your **ESP32-C3 Technical Reference Manual (TRM)** and board schematic before flashing.
 
 ---
 
-## Direct Build Commands
+## Exact Compile & Flash Commands (No Guesswork)
 
-Compile all `.c` files in your flat directory directly with `riscv32-esp-elf-gcc` and `esp32c3_baremetal.ld`, then package and flash with `esptool`.
+### Required Compiler Flags
+* **Architecture & ABI:** `-march=rv32imc_zicsr_zifencei -mabi=ilp32` matches the ESP32-C3 `RV32IMC` core and enables CSR / fence instructions required by bare-metal RISC-V code.
+* **Freestanding runtime:** `-ffreestanding -fno-builtin -fno-common -nostdlib` prevents GCC from assuming `libc` or injecting builtin calls that fail to link without a C library.
+* **Include path & linker script:** `-I.` resolves local headers from the flat directory; `-T esp32c3_baremetal.ld` sets memory regions (`iram_seg`, `dram_seg`), entry point `_start`, and section symbols.
+* **Strict warnings:** `-Wall -Wextra -Werror` is clean when unused parameters are cast with `(void)param;` and every header needed for a type/function is explicitly `#include`d.
 
 ```sh
 riscv32-esp-elf-gcc \
@@ -26,6 +32,7 @@ riscv32-esp-elf-gcc \
   -Wl,--gc-sections \
   -T esp32c3_baremetal.ld \
   startup_c3.c \
+  main.c \
   wdt_c3.c \
   gpio_c3.c \
   timer_c3.c \
@@ -53,10 +60,12 @@ esptool --chip esp32c3 --port /dev/ttyACM0 --baud 921600 \
 
 ## Startup & Linker (`esp32c3_baremetal.ld` & `startup_c3.c`)
 
-### What It Provides
+### How It Works
 
-* **Linker regions & symbols:** `iram_seg`, `dram_seg`, `.text`, `.data` (LMA/VMA), `.bss`, `.stack`, `_text_start`, `_text_end`, `_data_start`, `_data_end`, `_data_load_start`, `_bss_start`, `_bss_end`, `_stack_bottom`, `_stack_top`, `__global_pointer$`, `_heap_start`.
-* **Startup routines:** `void _start(void)` (sets `gp` and 16-byte-aligned `sp`, calls `c3_runtime_init()`, jumps to `main()`, halts on `wfi` if `main()` returns) and `void c3_runtime_init(void)` (copies `.data` and zeroes `.bss`).
+* `esp32c3_baremetal.ld` defines `iram_seg` and `dram_seg`, places code in `.text`, LMA-to-VMA initialized data in `.data`, zero-initialized globals in `.bss`, and stack space in `.stack`.
+* `startup_c3.c` defines `_start` in `.text.entry` (no standard C prologue/epilogue): loads `__global_pointer$` into `gp`, sets `sp` to `_stack_top` aligned to 16 bytes, calls `c3_runtime_init()`, calls `main()`, and executes `wfi` in a loop if `main()` ever returns.
+* `c3_runtime_init()` copies bytes from `_data_load_start` to `_data_start` (`_data_end - _data_start` bytes) and zeroes `_bss_start` (`_bss_end - _bss_start` bytes).
+* **Rule:** Declare linker symbols as arrays (`extern uint8_t _stack_top[];`), not scalar variables, and take `(uintptr_t)_stack_top` so the compiler does not dereference the symbol address as a pointer.
 
 ```c
 #include <stdint.h>
@@ -77,11 +86,13 @@ void startup_symbols_example(void) {
 
 ## Watchdogs (`wdt_c3.h` & `wdt_c3.c`)
 
-### What It Provides
+### How It Works
 
-* **Functions:** `wdt_c3_disable_all`, `rtc_wdt_c3_disable`, `rtc_wdt_c3_feed`, `rtc_wdt_c3_enable_reset`, `mwdt0_c3_disable`, `mwdt0_c3_feed`, `mwdt0_c3_enable_reset`.
+* Protects both `RTC_CNTL` (`RTC_WDT`) and `TIMG0` (`MWDT0`) behind write-protection unlock key `0x50D83AA1u` before changing enable/config/feed registers, then clears the unlock key afterward.
+* **Rule:** Call `wdt_c3_disable_all()` first in `main()` before long loops or delays; call `*_feed()` periodically once `*_enable_reset(uint32_t stage0_ticks)` is active.
 
 ```c
+#include <stdint.h>
 #include "wdt_c3.h"
 
 void wdt_example(void) {
@@ -100,10 +111,11 @@ void wdt_example(void) {
 
 ## GPIO (`gpio_c3.h` & `gpio_c3.c`)
 
-### What It Provides
+### How It Works
 
-* **Types & enums:** `gpio_c3_mode_t`, `gpio_c3_pull_t`, `gpio_c3_intr_t`, `gpio_c3_isr_fn`.
-* **Functions:** `gpio_c3_config`, `gpio_c3_set_direction`, `gpio_c3_set_pull`, `gpio_c3_write`, `gpio_c3_toggle`, `gpio_c3_read`, `gpio_c3_write_mask`, `gpio_c3_read_mask`, `gpio_c3_set_intr`, `gpio_c3_clear_intr`, `gpio_c3_irq_handler`.
+* Handles pins `0`..`21` (`uint32_t pin`) using `gpio_c3_mode_t` (`GPIO_MODE_DISABLE`, `GPIO_MODE_INPUT`, `GPIO_MODE_OUTPUT`, `GPIO_MODE_OUTPUT_OD`, `GPIO_MODE_INPUT_OUTPUT`, `GPIO_MODE_INPUT_OUTPUT_OD`), `gpio_c3_pull_t` (`GPIO_PULL_NONE`, `GPIO_PULL_UP`, `GPIO_PULL_DOWN`, `GPIO_PULL_UP_DOWN`), and `gpio_c3_intr_t` (`GPIO_INTR_DISABLE`, `GPIO_INTR_POSEDGE`, `GPIO_INTR_NEGEDGE`, `GPIO_INTR_ANYEDGE`, `GPIO_INTR_LOW_LEVEL`, `GPIO_INTR_HIGH_LEVEL`).
+* `gpio_c3_write()` and `gpio_c3_toggle()` use atomic set/clear registers (`W1TS` / `W1TC`), avoiding read-modify-write races on output registers.
+* `gpio_c3_set_intr(uint32_t pin, gpio_c3_intr_t intr_type, gpio_c3_isr_fn cb, void *arg)` registers a `void (*gpio_c3_isr_fn)(uint32_t pin, void *arg)` callback; your RISC-V interrupt handler must call `gpio_c3_irq_handler()` to dispatch and clear pending pin status.
 
 ```c
 #include <stdbool.h>
@@ -125,6 +137,7 @@ void gpio_example(void) {
 
     bool level = gpio_c3_read(9u);
     uint32_t mask = gpio_c3_read_mask();
+    gpio_c3_write_mask(1u << 3u, 0u);
     (void)level;
     (void)mask;
 }
@@ -135,9 +148,12 @@ void gpio_example(void) {
 
 ## Hardware Timer (`timer_c3.h` & `timer_c3.c`)
 
-### What It Provides
+### How It Works
 
-* **Functions:** `timer0_c3_init_us`, `timer0_c3_read_raw`, `timer0_c3_micros`, `timer0_c3_millis`, `delay_us`, `delay_ms`.
+* `timer0_c3_init_us(uint32_t src_clk_hz)` sets up `TIMG0` timer 0 with a divider derived from `src_clk_hz` so each tick equals `1 us`.
+* `timer0_c3_read_raw()` triggers an atomic counter latch before reading low and high 32-bit halves so the 54-bit counter does not tear mid-read.
+* `timer0_c3_micros()` and `timer0_c3_millis()` return `uint64_t`; `delay_us(uint64_t us)` and `delay_ms(uint32_t ms)` poll elapsed `timer0_c3_micros()` until the target interval completes.
+* **Rule:** Always call `timer0_c3_init_us(...)` before calling `timer0_c3_micros()`, `timer0_c3_millis()`, `delay_us()`, or `delay_ms()`.
 
 ```c
 #include <stdint.h>
@@ -162,10 +178,11 @@ void timer_example(void) {
 
 ## Pin Mux & GPIO Matrix (`pin_mux_c3.h` & `pin_mux_c3.c`)
 
-### What It Provides
+### How It Works
 
-* **Macros, enums & structs:** `PIN_MUX_C3_MAX_PIN`, `PIN_MUX_C3_NONE`, `c3_matrix_sig_t`, `c3_i2c0_pins_t`, `c3_spi2_pins_t`.
-* **Functions:** `pin_mux_c3_route_output`, `pin_mux_c3_route_input`, `pin_mux_c3_route_inout`, `pin_mux_c3_config_i2c0`, `pin_mux_c3_config_spi2`.
+* Configures `IO_MUX` function selection, pull resistors, and input/output enable bits alongside GPIO Matrix input/output signal routing (`c3_matrix_sig_t`).
+* Pass `PIN_MUX_C3_NONE` for optional pins you do not route through the matrix (such as `cs0_pin` when toggling chip select via `gpio_c3_write()`).
+* **Rule:** Avoid routing user signals onto pins reserved by your module's flash/PSRAM (`GPIO12`–`GPIO17`), and keep strapping pins (`GPIO2`, `GPIO8`, `GPIO9`) in valid boot states during reset.
 
 ```c
 #include "pin_mux_c3.h"
@@ -194,10 +211,11 @@ void pin_mux_example(void) {
 
 ## UART0 & USB Serial/JTAG (`uart0_c3.h`/`c` & `usb_jtag_c3.h`/`c`)
 
-### What It Provides
+### How It Works
 
-* **UART0 functions:** `uart0_c3_init`, `uart0_c3_putc`, `uart0_c3_write`, `uart0_c3_puts`, `uart0_c3_rx_available`, `uart0_c3_getc`, `uart0_c3_read`, `uart0_c3_enable_rx_irq`, `uart0_c3_irq_handler`.
-* **USB Serial/JTAG functions:** `usb_jtag_c3_init`, `usb_jtag_c3_putc`, `usb_jtag_c3_flush`, `usb_jtag_c3_write`, `usb_jtag_c3_puts`, `usb_jtag_c3_rx_available`, `usb_jtag_c3_getc`, `usb_jtag_c3_enable_rx_irq`, `usb_jtag_c3_irq_handler`.
+* `uart0_c3_init(uint32_t src_clk_hz, uint32_t baud)` programs the integer and fractional baud divider for `UART0`; `uart0_c3_putc(char c)`, `uart0_c3_write(const void *data, size_t len)`, and `uart0_c3_puts(const char *s)` push to the TX FIFO; `uart0_c3_enable_rx_irq(bool enable)` and `uart0_c3_irq_handler()` move RX FIFO bytes into a software ring buffer read via `uart0_c3_rx_available()`, `uart0_c3_getc()`, and `uart0_c3_read(void *dst, size_t max_len)`.
+* `usb_jtag_c3_init()` initializes the native USB Serial/JTAG peripheral (`GPIO18`/`GPIO19`).
+* **Rule for `usb_jtag_c3`:** `usb_jtag_c3_puts()` flushes automatically, but `usb_jtag_c3_putc()` and `usb_jtag_c3_write()` fill the TX endpoint buffer and require `usb_jtag_c3_flush()` (`WR_DONE`) to commit the packet to the host.
 
 ```c
 #include <stdint.h>
@@ -214,6 +232,12 @@ void console_example(void) {
     usb_jtag_c3_puts("USB Serial/JTAG online\r\n");
     usb_jtag_c3_putc('#');
     usb_jtag_c3_flush();
+
+    uint8_t buf[16];
+    if (uart0_c3_rx_available() > 0u) {
+        size_t n = uart0_c3_read(buf, sizeof(buf));
+        uart0_c3_write(buf, n);
+    }
 }
 
 ```
@@ -222,10 +246,10 @@ void console_example(void) {
 
 ## SPI2 Master & I2C0 Master (`spi2_c3.h`/`c` & `i2c0_c3.h`/`c`)
 
-### What It Provides
+### How It Works
 
-* **SPI2:** `spi2_c3_mode_t`, `spi2_c3_config_t`, `spi2_c3_set_clock`, `spi2_c3_set_mode`, `spi2_c3_init`, `spi2_c3_transfer`.
-* **I2C0:** `i2c0_status_t`, `i2c0_c3_config_t`, `i2c0_c3_set_timing`, `i2c0_c3_init`, `i2c0_c3_write`, `i2c0_c3_read`, `i2c0_c3_write_read`.
+* **SPI2 (`spi2_c3.h`):** `spi2_c3_init(const spi2_c3_config_t *cfg)` configures clock divider (`apb_clk_hz`, `sclk_hz`), `spi2_c3_mode_t` (`SPI2_MODE_0`..`SPI2_MODE_3`), and bit order (`lsb_first`). `spi2_c3_transfer(const uint8_t *tx, uint8_t *rx, size_t len)` accepts `NULL` (`0`) for `tx` (sends `0xFF`/`0x00` dummy bytes) or `rx` (discards incoming bytes) and automatically splits transfers larger than the 64-byte hardware FIFO into chunks. Chip select (`CS`) is toggled via `gpio_c3_write()` around `spi2_c3_transfer()`.
+* **I2C0 (`i2c0_c3.h`):** `i2c0_c3_init(const i2c0_c3_config_t *cfg)` sets SCL timing and timeout (`timeout_sp`). `i2c0_c3_write`, `i2c0_c3_read`, and `i2c0_c3_write_read` build command sequences in `COMD0..7` (START, 7-bit address + R/W bit, data bytes with `ACK` on intermediate reads and `NACK` on the final read byte, and STOP) and return `0` (`I2C0_OK`) or a negative `i2c0_status_t` error code (`I2C0_ERR_ARG`, `I2C0_ERR_NACK`, `I2C0_ERR_TIMEOUT`, `I2C0_ERR_BUF_SIZE`).
 
 ```c
 #include <stdint.h>
@@ -272,10 +296,10 @@ void bus_example(void) {
 
 ## Network Layer (`network_c3.h` & `network_c3.c`)
 
-### What It Provides
+### How It Works
 
-* **Constants, enums & structs:** `NET_C3_MAC_LEN`, `NET_C3_HCI_MAX_PAYLOAD`, `NET_C3_HCI_H4_MAX_LEN`, `net_wifi_state_t`, `net_hci_pkt_type_t`, `net_wifi_dma_desc_t`, `net_hci_frame_t`, `net_c3_backends_t`.
-* **Functions:** `net_c3_init`, `net_c3_poll`, `net_c3_wifi_set_power`, `net_c3_wifi_set_mac`, `net_c3_wifi_get_mac`, `net_c3_wifi_set_rx_dma`, `net_c3_wifi_send_desc`, `net_c3_wifi_set_state`, `net_c3_wifi_get_state`, `net_c3_ble_queue_cmd`, `net_c3_ble_queue_acl`, `net_c3_ble_pop_event`, `net_c3_ble_feed_rx_byte`, `net_c3_ble_encode_h4`.
+* **Wi-Fi side:** `net_c3_init(mac, backends)` programs the 6-byte MAC address into the Wi-Fi MAC registers and binds optional `net_c3_backends_t` callbacks (`wifi_tx_fn`, `hci_tx_fn`). `net_c3_wifi_set_power(bool powered_up)` toggles Wi-Fi MAC power state (`NET_WIFI_STATE_DOWN` <-> `NET_WIFI_STATE_STANDBY`), `net_c3_wifi_set_rx_dma()` sets the RX descriptor ring head, and `net_c3_wifi_send_desc()` dispatches a `net_wifi_dma_desc_t` via `wifi_tx_fn` if provided or triggers the TX DMA register directly. Because full 802.11 RF calibration, PHY tables, and WPA/association state machines are not implemented in bare MMIO alone, bind a real MAC/PHY/RF backend for live RF traffic.
+* **BLE HCI side:** `net_c3_ble_queue_cmd()` and `net_c3_ble_queue_acl()` push `net_hci_frame_t` items into the outbound ring (`16` slots). `net_c3_poll()` clears pending Wi-Fi MAC IRQ status and encodes queued outbound HCI frames into H4 wire format (`0x01` CMD, `0x02` ACL, `0x04` EVT) via `net_c3_ble_encode_h4()`, passing them to `hci_tx_fn(h4_bytes, h4_len, hci_tx_arg)`. Feed incoming controller bytes one at a time via `net_c3_ble_feed_rx_byte(uint8_t byte)` and drain parsed event frames with `net_c3_ble_pop_event(&evt)`.
 
 ```c
 #include <stdint.h>
@@ -315,5 +339,10 @@ void network_example(void) {
         (void)evt;
     }
 }
+
+```
+
+```
+
 
 ```
